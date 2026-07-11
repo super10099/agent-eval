@@ -84,16 +84,35 @@ async def main() -> None:
             progress_cb=lambda d, t: console.print(f"  {d}/{t}", end="\r"),
         )
         console.print()
+
+        # Persist every real (paid-for) agent run BEFORE attempting any judge
+        # scoring. Scoring is a separate, independently-failable pass — a judge
+        # API error (rate limit, exhausted credits, malformed JSON) must never
+        # cost us the underlying run data we already paid Anthropic/Cohere/
+        # Tavily for. run_suite() itself can take many minutes of real API
+        # spend; losing that to an unrelated downstream failure is the kind of
+        # bug an eval harness exists to not have.
         store.save_config(config)
         for t in tasks:
             store.save_task(t)
-        scores = []
         for r in results:
             store.save_run(r)
+
+        scores = []
+        for r in results:
             task = next(t for t in tasks if t.task_id == r.task_id)
-            s = await score_run(task, r, judge_client=judge_client)
+            try:
+                s = await score_run(task, r, judge_client=judge_client)
+            except Exception as exc:
+                console.print(f"  [yellow]judge scoring failed for {r.run_id} ({r.task_id}): "
+                               f"{type(exc).__name__}: {exc}[/]")
+                continue
             store.save_score(s)
             scores.append(s)
+        if len(scores) < len(results):
+            console.print(f"  [yellow]{len(results) - len(scores)}/{len(results)} runs could not be "
+                           f"judge-scored — re-run `agent-eval score {config.config_id} --db {args.db}` "
+                           "once the judge is available again.[/]")
         n_ok = sum(1 for r in results if r.ok)
         cost = sum(r.total_cost_usd for r in results)
         tokens = sum(r.total_input_tokens + r.total_output_tokens for r in results)
