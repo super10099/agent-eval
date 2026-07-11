@@ -55,6 +55,12 @@ class RunnerConfig:
     n_repeats: int = 3
     concurrency: int = 4
     task_timeout_s: float = 300.0
+    # Real agent infra (LLM APIs, Cohere, Tavily, a stalled embedding-model
+    # download, ...) is flaky in ways that have nothing to do with the agent
+    # under test being good or bad. One retry on timeout/exception absorbs
+    # that noise instead of recording a transient network hiccup as an agent
+    # failure and polluting the score distribution.
+    max_retries: int = 1
 
 
 async def _run_one(
@@ -65,26 +71,30 @@ async def _run_one(
     params: dict[str, object],
     semaphore: asyncio.Semaphore,
     timeout_s: float,
+    max_retries: int = 1,
 ) -> RunResult:
     async with semaphore:
-        try:
-            result = await asyncio.wait_for(
-                adapter.run(task, run_index, **params), timeout=timeout_s
-            )
-        except asyncio.TimeoutError:
-            result = RunResult(
-                task_id=task.task_id,
-                config_id=config.config_id,
-                run_index=run_index,
-                error=f"TimeoutError: exceeded {timeout_s}s",
-            )
-        except Exception as exc:  # adapter misconfiguration or unhandled crash
-            result = RunResult(
-                task_id=task.task_id,
-                config_id=config.config_id,
-                run_index=run_index,
-                error=f"{type(exc).__name__}: {exc}",
-            )
+        result: RunResult | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                result = await asyncio.wait_for(
+                    adapter.run(task, run_index, **params), timeout=timeout_s
+                )
+                break
+            except asyncio.TimeoutError:
+                result = RunResult(
+                    task_id=task.task_id,
+                    config_id=config.config_id,
+                    run_index=run_index,
+                    error=f"TimeoutError: exceeded {timeout_s}s (attempt {attempt + 1}/{max_retries + 1})",
+                )
+            except Exception as exc:  # adapter misconfiguration or unhandled crash
+                result = RunResult(
+                    task_id=task.task_id,
+                    config_id=config.config_id,
+                    run_index=run_index,
+                    error=f"{type(exc).__name__}: {exc} (attempt {attempt + 1}/{max_retries + 1})",
+                )
         result.config_id = config.config_id
         return result
 
@@ -113,7 +123,8 @@ async def run_suite(
     async def _wrapped(task: Task, run_index: int) -> RunResult:
         nonlocal done
         result = await _run_one(
-            adapter, task, run_index, config, params, semaphore, runner_config.task_timeout_s
+            adapter, task, run_index, config, params, semaphore,
+            runner_config.task_timeout_s, runner_config.max_retries,
         )
         if progress_cb:
             async with done_lock:

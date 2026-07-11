@@ -50,7 +50,19 @@ async def main() -> None:
     from adapters.langgraph_research_agent import LangGraphResearchAgentAdapter
 
     all_tasks = load_tasks(args.dataset)
-    tasks = [t for t in all_tasks if t.tier.value in args.tiers][: args.limit]
+    by_tier: dict[str, list] = {}
+    for t in all_tasks:
+        if t.tier.value in args.tiers:
+            by_tier.setdefault(t.tier.value, []).append(t)
+    # Round-robin across tiers instead of filter+slice, so a small --limit still
+    # gets tier diversity rather than just the first N rows of the dataset file
+    # (which happen to all be single_hop, since the file groups tasks by tier).
+    tasks = []
+    for group in zip(*(by_tier[t] for t in args.tiers if t in by_tier)):
+        tasks.extend(group)
+        if len(tasks) >= args.limit:
+            break
+    tasks = tasks[: args.limit]
     console.print(f"Ablating over {len(tasks)} tasks x {args.n} repeats x 2 conditions "
                   f"= {len(tasks) * args.n * 2} total agent runs.")
 
