@@ -105,12 +105,17 @@ agent-eval compare <baseline_config_id> <candidate_config_id> --db runs/agent_ev
 
 ## Cost
 
-Each research run makes ~6-12 real LLM calls (planner, N sub-question tool
-loops, critic, synthesizer) plus Cohere rerank and Tavily search calls.
-Budget roughly $0.05-$0.15 per run at claude-sonnet-4-6 pricing, so a
-5-task x 3-repeat batch is on the order of $1-2, and a 34-task full suite at
-N=3 is on the order of $10-15. The `run` command prints total cost after
-every batch; `agent-eval list-configs` shows historical batches.
+Measured, not estimated: 3 real single-hop tasks (default `max_iterations=2`,
+concurrency=3) cost **$1.42** total ($0.36-$0.58/run, 72K-122K tokens/run,
+138-159s latency/run) — see "Results" below. That's substantially higher than
+a naive "one Claude call" estimate because each run is 30-50 trajectory
+steps: a planner call, 3-4 parallel `research_one` sub-agents each doing
+their own multi-turn tool loop (both `retrieve_documents` *and* `web_search`
+per sub-question, even when the local corpus alone would answer it — see
+"Results"), a critic call, and an 8K-token synthesis stream. Budget
+**~$0.35-0.60/run** at default settings; a 34-task suite at N=3 is
+**~$35-60**, not $10-15. The `run` command prints total cost after every
+batch; `agent-eval list-configs` shows historical batches.
 
 ## Design decisions worth reading the code for
 
@@ -159,10 +164,98 @@ every batch; `agent-eval list-configs` shows historical batches.
   the harness's cost total. Rare in practice once the timeout is set
   realistically (600s+ for this agent), but real money was spent on the
   cancelled call regardless.
-- **Judge calibration and ablation results below reflect a small real
-  sample** (cost-bounded for this exercise), not the full 34-task suite at
-  N=3. Scaling up is a config change (`--limit`, `--n`), not a code change.
+- **The critic-loop ablation did not finish.** The Anthropic account backing
+  this build ran out of API credit balance 1 run into a 24-run ablation (see
+  "Results" below) — a real, external constraint, not a code issue. Discovering
+  this also surfaced and fixed a genuine data-loss bug (`scripts/run_ablation.py`
+  was scoring-then-saving in one pass, so a mid-batch judge failure discarded
+  already-paid-for run results; it now saves every run before attempting any
+  scoring). Re-running the same command once credits are available will
+  complete it with no code changes.
+- **Judge calibration is n=3, not the ~30 this design calls for.** Small
+  enough that the kappa number itself isn't trustworthy — but see "Results,"
+  it's already large enough to have caught a real judge failure mode.
 
 ## Results
 
-_Filled in after the real calibration + ablation runs — see below._
+These are the actual numbers from this build, not projections. Everything
+below is reproducible from `runs/smoke.db` and `runs/ablation.db` in this repo.
+
+### End-to-end smoke run (3 real tasks, single_hop tier, default config)
+
+| task  | ok | tokens (in/out)  | cost   | latency | composite score |
+|-------|----|--------------------|--------|---------|------------------|
+| sh_01 | yes | 72,396 / 9,429    | $0.359 | 138.1s  | 0.94 |
+| sh_02 | yes | 121,566 / 14,615  | $0.584 | 159.0s  | 0.48 |
+| sh_03 | yes | 89,704 / 14,095   | $0.481 | 157.7s  | 0.42 |
+
+sh_02 and sh_03 score much lower than sh_01 despite the judge rating all
+three "good" (7-9/10) — because **the programmatic gate caught what the judge
+missed or under-weighted**:
+- **sh_03's judge rationale explicitly names a fabricated citation**
+  (`arxiv.org/pdf/2604.01733`, which does not exist) but still scored it
+  7/10 overall. The deterministic groundedness check independently measured
+  only 45% of cited URLs as traceable to actually-retrieved sources.
+- **sh_02's judge rationale flags specific statistics of "uncertain
+  fidelity"** (a claimed "56% hallucination rate") but scored accuracy 7/10
+  anyway. citation_score=0.0 because the output never cited the paper's own
+  arXiv ID in the exact format the task expects.
+
+This is the harness working as designed: layer 1 (deterministic) and layer 2
+(judge) disagreeing is exactly the signal `composite_score`'s gating exists
+to act on, and it's why "deterministic checks are the load-bearing layer" is
+a design principle here, not just a slogan.
+
+A secondary, unplanned finding from the same 3 runs: the agent calls **both**
+`retrieve_documents` (local corpus) and `web_search` for nearly every
+sub-question, even on purely local-corpus tasks — 11-18 tool calls per run
+against only 3-4 sub-questions. That redundant-tool-call pattern is exactly
+what `TrajectoryMetrics.redundant_tool_calls` and the trajectory layer exist
+to surface, and it's a plausible next ablation (does forcing local-corpus-first
+change cost without hurting quality?).
+
+### Judge calibration (n=3 — see "Known limitations")
+
+```
+kappa=0.000 (slight), observed agreement=0.333, expected(chance)=0.333
+```
+
+At n=3 this number has no statistical weight on its own. What it does show,
+concretely: on 2 of the 3 labeled runs (sh_02, sh_03) my rubric-based human
+label disagreed with the judge by a full bucket (mid vs. high, low vs. mid) —
+in both cases because the judge under-penalized a fabrication its own
+rationale had already identified. That's a real, mechanistically-explained
+disagreement, not a rounding artifact — exactly the kind of finding that
+justifies this harness's rule of never trusting an unaudited judge. Reproduce
+with `python calibration/run_calibration.py`; extend by labeling more rows in
+`calibration/labeled_outputs.jsonl` (no API calls needed — it grades against
+judge scores already stored in `runs/smoke.db`).
+
+### Critic-loop ablation: incomplete (credit-exhausted mid-run)
+
+One real run completed before the account hit its credit ceiling:
+`critic_loop_off` (max_iterations=1), task sh_01, cost $0.320, 29 trajectory
+steps, 68,568 tokens. Not enough for any comparison. To finish it:
+
+```bash
+set -a && source ../ai-research-agent/.env && set +a
+AGENT_EVAL_TARGET_REPO=../ai-research-agent \
+  ../ai-research-agent/.venv/bin/python scripts/run_ablation.py --limit 4 --n 3 --concurrency 3 --db runs/ablation.db
+```
+
+### A bug this project found in the target repo (not itself)
+
+Running 3 real tasks at `--concurrency 3` deadlocked every time, with zero
+CPU progress, until killed. Root cause: `ai-research-agent/src/ingestion/embedder.py`'s
+lazy singleton (`if _model is None: _model = SentenceTransformer(...)`) has a
+classic check-then-act race. The planner fans out 3-4 parallel `research_one`
+branches via LangGraph's `Send` API, each embedding a query in its own thread
+via `asyncio.to_thread`; on the very first concurrent wave, every thread sees
+`_model is None` simultaneously and each starts its own ~1.3GB PyTorch model
+load, which contends over the same OpenMP/torch thread-pool init and hangs
+rather than just being slow. This isn't an eval-harness-specific problem — any
+real usage of the target app's own API hits the same race the first time a
+topic decomposes into more than one sub-question (the common case). Fixed
+with a double-checked lock in that file (see that repo's working tree diff);
+not yet committed there, since committing to a different project's history
+wasn't this session's call to make unilaterally.
